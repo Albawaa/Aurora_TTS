@@ -1,4 +1,4 @@
 {
-    "chaos_mode": false,
-    "chaos_interrupt_seconds": 3.0
+    "chaos_mode_enabled": false,
+    "chaos_minimum_playback_seconds": 3.0
 }
