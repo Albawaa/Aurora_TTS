@@ -17,12 +17,15 @@ try {
     
     Write-Host "Virtual environment created and activated successfully!" -ForegroundColor Green
 
-    # Install project dependencies
+    # Install pypi project dependencies
     Write-Host "======== Installing dependencies ========" -ForegroundColor Cyan
     pip install -r requirements.txt
     if ($LASTEXITCODE -ne 0) { throw "Failed to install requirements" }
 
     Write-Host "Installed project dependencies successfully!" -ForegroundColor Green
+
+    # Install model from huggingface-hub
+    python -c "from huggingface_hub import snapshot_download; snapshot_download('hexgrad/Kokoro-82M')"
 }
 catch {
     Write-Host "Environment setup failed!" -ForegroundColor Red
