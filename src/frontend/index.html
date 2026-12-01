@@ -6,50 +6,338 @@
     <style>
         body { font-family: sans-serif; text-align: center; background: transparent; color: white; margin-top: 50px; }
         #trackName { font-size: 18px; font-weight: bold; background: rgba(0,0,0,0.6); padding: 10px; border-radius: 5px; display: inline-block; }
+        #playbackControls { background: rgba(0,0,0,0.6); color: white; padding: 10px; border-radius: 5px; display: inline-block; margin-top: 8px; }
+        #controls { margin: 0 0 8px; }
     </style>
 </head>
 <body>
 
 <div id="trackName">Waiting for server...</div>
+<div>
+<!-- disabled during settings load -->
+<div id="playbackControls">
+<p id="controls">
+    <label><input id="chaosMode" type="checkbox" disabled> Chaos Mode (interrupt)</label>
+    <label title="Minimum elapsed playback time before interruption">
+        <input id="chaosMinimumPlaybackSeconds" type="text" inputmode="decimal" style="width: 5em;" disabled> seconds
+    </label>
+</p>
+<div id="playbackQueueStatus">Playback queue: connecting...</div>
+</div>
+</div>
 <audio id="audioPlayer"></audio>
 
 <script>
-    const audioPlayer = document.getElementById('audioPlayer');
+    let audioPlayer = document.getElementById('audioPlayer');
     const trackNameDiv = document.getElementById('trackName');
-    
-    let activeTrack = ""; // Tracks what is currently loaded
+    const chaosModeCheckbox = document.getElementById('chaosMode');
+    const chaosMinimumPlaybackSecondsInput = document.getElementById('chaosMinimumPlaybackSeconds');
+    const playbackQueueStatusDiv = document.getElementById('playbackQueueStatus');
 
-    function checkForNewAudio() {
-        const baseUri = window.location.origin;
-        // Fetch the data from the custom Python API
-        fetch(`${baseUri}/current-track`)
-            .then(response => response.json())
-            .then(data => {
-                const latestTrack = data.filename;
+    const PLAYBACK_WEBSOCKET_PORT = 30002;
+    const RECONNECT_DELAY_MS = 2000;
 
-                if (latestTrack !== activeTrack) {
-                    console.log(`New track detected: ${latestTrack}`);
-                    activeTrack = latestTrack;
-                    
-                    // Update text on screen for OBS overlay
-                    const cleanName = latestTrack.replace('external-audio/', '');
-                    trackNameDiv.innerText = `Now Playing: ${cleanName}`;
+    let playbackWebSocket = null;
+    let reconnectTimeoutId = null;
+    let chaosInterruptTimeoutId = null;
+    let activeTrack = null;
+    let queuedTrackCount = 0; // not counting the one playing.
+    let playbackSettings = null; // The server loads these defaults from config/playback.json
+    let pendingPlaybackSettings = null; // settings sent but the server didn't confirm yet
+    let isAudioPlaying = false;
+    let hasReportedTrackFinished = false;
+    let isPageClosing = false;
 
-                    // Update audio element and force playback
-                    audioPlayer.src = `${baseUri}/${latestTrack}`;
-                    audioPlayer.load();
-                    audioPlayer.play()
-                        .catch(err => console.log("Autoplay waiting for OBS interaction/source reload."));
-                }
-            })
-            .catch(err => console.error("Error connecting to server:", err));
+    function sendWebSocketMessage(browserMessage) {
+        if (!playbackWebSocket || playbackWebSocket.readyState !== WebSocket.OPEN) {
+            return false;
+        }
+        try {
+            playbackWebSocket.send(JSON.stringify(browserMessage));
+            return true;
+        } catch (error) {
+            console.error('WebSocket send failed:', error);
+            return false;
+        }
     }
 
-    // Check for updates every 3000 milliseconds (3 seconds)
-    setInterval(checkForNewAudio, 3000);
+    // Cancel the old interrupt timer before scheduling another or stopping audio
+    function cancelChaosInterruptTimer() {
+        clearTimeout(chaosInterruptTimeoutId);
+        chaosInterruptTimeoutId = null;
+    }
 
-    // Initial check when page loads
-    checkForNewAudio();
+    function stopAndReplaceAudioPlayer() {
+        cancelChaosInterruptTimer();
+        isAudioPlaying = false;
+        const previousAudioPlayer = audioPlayer;
+        audioPlayer = document.createElement('audio');
+        audioPlayer.id = 'audioPlayer';
+        previousAudioPlayer.replaceWith(audioPlayer);
+        previousAudioPlayer.pause();
+        previousAudioPlayer.removeAttribute('src');
+        previousAudioPlayer.load();
+    }
+
+    // Tell the server when the track finished, whether normally or got interrupted >:3
+    function reportTrackFinished(playbackOutcome) {
+        if (!activeTrack || hasReportedTrackFinished) {
+            return;
+        }
+        const trackId = activeTrack.trackId;
+        hasReportedTrackFinished = true;
+        stopAndReplaceAudioPlayer();
+        trackNameDiv.innerText = playbackOutcome === 'interrupted'
+            ? 'Interrupted. Waiting for next track...'
+            : 'Finished. Waiting for next track...';
+
+        const completionMessage = {
+            messageType: 'track_finished',
+            trackId,
+            playbackOutcome
+        };
+        if (!sendWebSocketMessage(completionMessage) && playbackWebSocket) {
+            playbackWebSocket.close();
+        }
+    }
+
+    function interruptAudioIfAllowed() {
+        cancelChaosInterruptTimer();
+        if (!playbackSettings || !playbackSettings.chaos_mode_enabled || queuedTrackCount === 0) {
+            return;
+        }
+        if (!activeTrack || hasReportedTrackFinished || !isAudioPlaying ||
+                audioPlayer.paused || audioPlayer.ended) {
+            return;
+        }
+
+        const secondsUntilInterruption = playbackSettings.chaos_minimum_playback_seconds - audioPlayer.currentTime;
+        if (secondsUntilInterruption <= 0) {
+            reportTrackFinished('interrupted');
+            return;
+        }
+
+        const interruptTimerDelayMs = Math.min(2147483647,
+            Math.max(20, secondsUntilInterruption * 1000 / Math.max(audioPlayer.playbackRate, 0.01)));
+        chaosInterruptTimeoutId = setTimeout(interruptAudioIfAllowed, interruptTimerDelayMs);
+    }
+
+    function playAssignedTrack(track) {
+        stopAndReplaceAudioPlayer();
+        activeTrack = track;
+        hasReportedTrackFinished = false;
+        const trackAudioPlayer = audioPlayer;
+        const cleanName = track.audioPath.replace('external-audio/', '');
+        // Make sure this event belongs to the current unfinished track
+        function isAudioPlayerStillAssignedToTrack() {
+            return trackAudioPlayer === audioPlayer && activeTrack &&
+                activeTrack.trackId === track.trackId && !hasReportedTrackFinished;
+        }
+
+        trackNameDiv.innerText = `Loading: ${cleanName}`;
+
+        // playback started
+        trackAudioPlayer.addEventListener('playing', () => {
+            if (!isAudioPlayerStillAssignedToTrack()) {
+                return;
+            }
+            isAudioPlaying = true;
+            trackNameDiv.innerText = `Now Playing: ${cleanName}`;
+            interruptAudioIfAllowed();
+        });
+        // avoid intterupting while paused/buffering/seeking
+        for (const event of ['waiting', 'pause', 'seeking']) {
+            trackAudioPlayer.addEventListener(event, () => {
+                if (!isAudioPlayerStillAssignedToTrack()) {
+                    return;
+                }
+                isAudioPlaying = false;
+                cancelChaosInterruptTimer();
+            });
+        }
+        trackAudioPlayer.addEventListener('timeupdate', () => {
+            if (isAudioPlayerStillAssignedToTrack()) {
+                interruptAudioIfAllowed();
+            }
+        });
+        trackAudioPlayer.addEventListener('ended', () => {
+            if (isAudioPlayerStillAssignedToTrack()) {
+                reportTrackFinished('ended');
+            }
+        });
+
+        function handlePlaybackError(error) {
+            if (!isAudioPlayerStillAssignedToTrack()) {
+                return;
+            }
+            isAudioPlaying = false;
+            cancelChaosInterruptTimer();
+            trackNameDiv.innerText = `Playback blocked or failed: ${cleanName}`;
+            console.error('Playback blocked or failed:', error);
+        }
+        trackAudioPlayer.addEventListener('error', () => handlePlaybackError(trackAudioPlayer.error));
+        // Fetch the WAV
+        trackAudioPlayer.src = new URL(track.audioPath, window.location.origin + '/').href;
+        trackAudioPlayer.load();
+        trackAudioPlayer.play().catch(handlePlaybackError);
+    }
+
+    // Fill the controls with the settings the server sent (initially from JSON).
+    function applyPlaybackSettingsToControls(receivedPlaybackSettings) {
+        playbackSettings = receivedPlaybackSettings;
+        chaosModeCheckbox.checked = receivedPlaybackSettings.chaos_mode_enabled;
+        const minimumPlaybackSeconds = receivedPlaybackSettings.chaos_minimum_playback_seconds;
+        chaosMinimumPlaybackSecondsInput.value = Number.isInteger(minimumPlaybackSeconds)
+            ? minimumPlaybackSeconds.toFixed(1)
+            : String(minimumPlaybackSeconds);
+        chaosModeCheckbox.disabled = false;
+        chaosMinimumPlaybackSecondsInput.disabled = false;
+    }
+
+    // Compare settings to know if the server confirmed changes
+    function playbackSettingsMatch(firstSettings, secondSettings) {
+        if (!firstSettings || !secondSettings) {
+            return false;
+        }
+        return firstSettings.chaos_mode_enabled === secondSettings.chaos_mode_enabled &&
+            firstSettings.chaos_minimum_playback_seconds === secondSettings.chaos_minimum_playback_seconds;
+    }
+
+    function submitPlaybackSettings() {
+        if (!playbackSettings) {
+            return;
+        }
+        const typedMinimumPlaybackSeconds = chaosMinimumPlaybackSecondsInput.value.trim();
+        const minimumPlaybackSeconds = Number(typedMinimumPlaybackSeconds);
+        // No empty/non-decimal/negatives/overflow
+        if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(typedMinimumPlaybackSeconds) ||
+                !Number.isFinite(minimumPlaybackSeconds) || minimumPlaybackSeconds < 0) {
+            applyPlaybackSettingsToControls(playbackSettings);
+            return;
+        }
+        const updatedPlaybackSettings = {
+            chaos_mode_enabled: chaosModeCheckbox.checked,
+            chaos_minimum_playback_seconds: minimumPlaybackSeconds
+        };
+        // Apply valid input when committed (field focus changed).
+        const settingsUpdateMessage = {
+            messageType: 'update_playback_settings',
+            playbackSettings: updatedPlaybackSettings
+        };
+        if (!sendWebSocketMessage(settingsUpdateMessage)) {
+            applyPlaybackSettingsToControls(playbackSettings);
+            return;
+        }
+        pendingPlaybackSettings = updatedPlaybackSettings;
+        playbackSettings = updatedPlaybackSettings;
+        interruptAudioIfAllowed();
+    }
+
+    // Send changes on input element change
+    chaosModeCheckbox.addEventListener('change', submitPlaybackSettings);
+    chaosMinimumPlaybackSecondsInput.addEventListener('change', submitPlaybackSettings);
+    chaosMinimumPlaybackSecondsInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            chaosMinimumPlaybackSecondsInput.blur();
+        }
+    });
+
+    function connectPlaybackWebSocket() {
+        if (isPageClosing) {
+            return;
+        }
+        const newWebSocket = new WebSocket(`ws://${window.location.hostname}:${PLAYBACK_WEBSOCKET_PORT}/playback`);
+        playbackWebSocket = newWebSocket;
+        let isAnotherPlaybackBrowserConnected = false;
+        newWebSocket.onopen = () => {
+            if (playbackWebSocket !== newWebSocket) {
+                return;
+            }
+            trackNameDiv.innerText = 'Connected. Waiting for playback state...';
+        };
+        newWebSocket.onmessage = event => {
+            if (playbackWebSocket !== newWebSocket) {
+                return;
+            }
+            const serverMessage = JSON.parse(event.data);
+            if (serverMessage.messageType === 'playback_browser_busy') {
+                isAnotherPlaybackBrowserConnected = true;
+                trackNameDiv.innerText = 'Another playback browser is connected.';
+                return;
+            }
+            if (serverMessage.messageType !== 'playback_state') {
+                return;
+            }
+            // The server sends the config on connect/state changed
+            if (pendingPlaybackSettings &&
+                    playbackSettingsMatch(pendingPlaybackSettings, serverMessage.playbackSettings)) {
+                pendingPlaybackSettings = null;
+            }
+            if (!pendingPlaybackSettings &&
+                    (!playbackSettingsMatch(playbackSettings, serverMessage.playbackSettings) || chaosModeCheckbox.disabled)) {
+                applyPlaybackSettingsToControls(serverMessage.playbackSettings);
+            }
+            queuedTrackCount = serverMessage.queuedTrackCount;
+            playbackQueueStatusDiv.innerText = `Playback queue: ${queuedTrackCount} waiting`;
+
+            if (!serverMessage.currentTrack) {
+                stopAndReplaceAudioPlayer();
+                activeTrack = null;
+                hasReportedTrackFinished = false;
+                trackNameDiv.innerText = 'Waiting for audio...';
+            } else if (!activeTrack || activeTrack.trackId !== serverMessage.currentTrack.trackId) {
+                playAssignedTrack(serverMessage.currentTrack);
+            } else {
+                interruptAudioIfAllowed();
+            }
+        };
+		
+		// server disconnected cleanup
+        newWebSocket.onclose = () => {
+            if (playbackWebSocket !== newWebSocket) {
+                return;
+            }
+            playbackWebSocket = null;
+            stopAndReplaceAudioPlayer();
+            activeTrack = null;
+            hasReportedTrackFinished = false;
+            queuedTrackCount = 0;
+            pendingPlaybackSettings = null;
+            playbackSettings = null;
+            chaosModeCheckbox.disabled = true;
+            chaosMinimumPlaybackSecondsInput.disabled = true;
+            trackNameDiv.innerText = isAnotherPlaybackBrowserConnected
+                ? 'Another playback browser is connected.'
+                : 'Disconnected. Reconnecting...';
+            playbackQueueStatusDiv.innerText = 'Playback queue: disconnected';
+            if (!isPageClosing) {
+                reconnectTimeoutId = setTimeout(connectPlaybackWebSocket, RECONNECT_DELAY_MS);
+            }
+        };
+        newWebSocket.onerror = error => console.error('Playback WebSocket error:', error);
+    }
+
+    // Cleanup on page close
+    window.addEventListener('pagehide', () => {
+        isPageClosing = true;
+        clearTimeout(reconnectTimeoutId);
+        stopAndReplaceAudioPlayer();
+        if (playbackWebSocket) {
+            playbackWebSocket.close();
+        }
+    });
+    // Reconnect if the browser restores page from cache
+    window.addEventListener('pageshow', event => {
+        if (event.persisted) {
+            isPageClosing = false;
+            if (playbackWebSocket) {
+                playbackWebSocket.close();
+            } else {
+                connectPlaybackWebSocket();
+            }
+        }
+    });
+    connectPlaybackWebSocket();
 </script>
 
 </body>
