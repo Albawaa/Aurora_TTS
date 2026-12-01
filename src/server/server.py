@@ -11,12 +11,12 @@ from audio_web_server import AudioWebServer
 
 
 HOST = '127.0.0.1'  # TTS Server address
-PORT = 30000  # TTS server port
+PORT = 30000  # TTS server port (initiate port no above 1024 to avoid conflicts)
 AUDIO_HOST = '127.0.0.1'  # Audio Web Server address (browser source)
 AUDIO_PORT = 30001  # Audio Web Server port
 PLAYBACK_WEBSOCKET_PORT = 30002  # Playback control connection to the browser
-MAX_TTS_QUEUE = 100  # Max TTS generation queue length
-MAX_CLIENT_QUEUE = 128
+MAX_TTS_QUEUE = 100  # Max TTS queue lenght
+MAX_CLIENT_QUEUE = 128 # Max client connecting queueueueueue
 MAX_TWITCH_MSG_LENGTH = 500
 CHAR_SIZE = 4
 MAX_MSG_LENGTH = MAX_TWITCH_MSG_LENGTH*CHAR_SIZE
@@ -24,6 +24,10 @@ CLIENT_RECEIVE_TIMEOUT_SECONDS = 5.0
 
 
 class AuroraServer():
+    '''
+    Backbone of the TTS server, handles the processor thread, thread pool executor for the client connections
+    audio web server and the web server thread.
+    '''
     def __init__(self):
         self._tts_input_queue = queue.Queue(MAX_TTS_QUEUE)
         self._shutdown_event = threading.Event()
@@ -42,6 +46,12 @@ class AuroraServer():
         signal.signal(signal.SIGINT, self._handle_shutdown)
 
     def _unqueues_your_queue(self) -> str | None:
+        '''
+        Dispenses the tts queue elements (tts text)
+        Returns:
+            - (str or None): Returns the tts text if there is, or None if the queue
+                            is empty or if the tts is shutdown.
+        '''
         if self._shutdown_event.is_set():
             return None
         try:
@@ -61,7 +71,7 @@ class AuroraServer():
             return
 
         while not self._shutdown_event.is_set():
-            tts_message = self._unqueues_your_queue()
+            tts_message = self._unqueues_your_queue() # Unqueueuees ur message
             if tts_message is None:
                 continue
             try:
@@ -77,7 +87,12 @@ class AuroraServer():
         self._logger.info("TTS server stopped.")
 
     def _handle_client(self, client_socket: socket.socket) -> None:
-        '''Receives one UTF-8 message per connection and queues it for inference.'''
+        '''
+        Receives client meesage and puts it into the tts queue.
+        Parameters:
+            - client_socket(socket): The socket to receive the message and
+                                    close the connection once done.
+        '''
         try:
             with client_socket:
                 client_socket.settimeout(CLIENT_RECEIVE_TIMEOUT_SECONDS)
